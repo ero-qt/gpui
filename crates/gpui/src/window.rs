@@ -8536,7 +8536,7 @@ mod tests {
         ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle,
         InputEvent as _, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
         LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-        Pixels, PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels,
+        Pixels, PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels, SharedString,
         StatefulInteractiveElement as _, Styled, TestAppContext, ThermalState, TouchDragEvent,
         TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window, WindowAppearance,
         WindowBounds, WindowOptions, canvas, div, hsla, point, prelude::FluentBuilder as _, px,
@@ -10466,6 +10466,406 @@ mod tests {
         assert_eq!(
             cx.test_window(failed.window).external_drag_files(),
             [(failed_path, true)]
+        );
+    }
+
+    struct DraggedValueDragView {
+        label: SharedString,
+        observed_drops: Rc<RefCell<Vec<SharedString>>>,
+    }
+
+    impl Render for DraggedValueDragView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("dragged-value-drag")
+                .size_full()
+                .on_drag(self.label.clone(), |_, _, _, cx| cx.new(|_| Empty))
+                .external_drag_payload(|_: &SharedString, _, _| {
+                    Some(ExternalDragPayload::DraggedValue)
+                })
+                .on_drop({
+                    let observed_drops = self.observed_drops.clone();
+                    move |label: &SharedString, _, _| {
+                        observed_drops.borrow_mut().push(label.clone())
+                    }
+                })
+        }
+    }
+
+    fn drag_out_of_window(cx: &mut TestAppContext, window: AnyWindowHandle) {
+        cx.test_window(window).set_start_external_drag_result(true);
+        let update_result = cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: point(px(10.), px(10.)),
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(20.), px(20.)),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Default::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(-1.), px(20.)),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Default::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(!cx.has_active_drag());
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to promote drag: {update_result:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn dragged_value_drag_is_restored_in_any_window(cx: &mut TestAppContext) {
+        let source: AnyWindowHandle = cx
+            .add_window(|_, _| DraggedValueDragView {
+                label: "source".into(),
+                observed_drops: Rc::default(),
+            })
+            .into();
+        let destination: AnyWindowHandle = cx
+            .add_window(|_, _| DraggedValueDragView {
+                label: "destination".into(),
+                observed_drops: Rc::default(),
+            })
+            .into();
+        drag_out_of_window(cx, source);
+        let reentry_position = point(px(30.), px(30.));
+
+        let update_result = cx.update_window(destination, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position: reentry_position,
+                    paths: ExternalPaths::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert_eq!(
+                cx.active_drag_value()
+                    .and_then(|value| value.downcast_ref::<SharedString>()),
+                Some(&SharedString::from("source"))
+            );
+
+            window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
+            assert!(!cx.has_active_drag());
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to restore drag in destination window: {update_result:?}"
+        );
+
+        let update_result = cx.update_window(source, |_, window, cx| {
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position: reentry_position,
+                    paths: ExternalPaths::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert_eq!(
+                cx.active_drag_value()
+                    .and_then(|value| value.downcast_ref::<SharedString>()),
+                Some(&SharedString::from("source"))
+            );
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to restore drag in source window: {update_result:?}"
+        );
+
+        let update_result = cx.update_window(source, |_, window, cx| {
+            window.dispatch_event(FileDropEvent::Ended.to_platform_input(), cx);
+            assert!(!cx.has_active_drag());
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to end drag in source window: {update_result:?}"
+        );
+        assert!(!cx.update(|cx| cx.end_platform_drag(source.window_id())));
+    }
+
+    struct DragPreview(Rc<RefCell<Vec<crate::WindowId>>>);
+
+    impl Render for DragPreview {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0.borrow_mut().push(window.window_handle().window_id());
+            Empty
+        }
+    }
+
+    struct DragPreviewView {
+        preview_windows: Rc<RefCell<Vec<crate::WindowId>>>,
+    }
+
+    impl Render for DragPreviewView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("drag-preview")
+                .size_full()
+                .on_drag(SharedString::from("source"), {
+                    let preview_windows = self.preview_windows.clone();
+                    move |_, _, _, cx| cx.new(|_| DragPreview(preview_windows.clone()))
+                })
+                .external_drag_payload(|_: &SharedString, _, _| {
+                    Some(ExternalDragPayload::DraggedValue)
+                })
+        }
+    }
+
+    #[gpui::test]
+    fn restored_drag_is_painted_only_in_window_it_is_restored_in(cx: &mut TestAppContext) {
+        let preview_windows = Rc::new(RefCell::new(Vec::new()));
+        let source: AnyWindowHandle = cx
+            .add_window({
+                let preview_windows = preview_windows.clone();
+                move |_, _| DragPreviewView { preview_windows }
+            })
+            .into();
+        let destination: AnyWindowHandle = cx.add_window(|_, _| Empty).into();
+        drag_out_of_window(cx, source);
+
+        let update_result = cx.update_window(destination, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position: point(px(30.), px(30.)),
+                    paths: ExternalPaths::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to restore drag in destination window: {update_result:?}"
+        );
+        preview_windows.borrow_mut().clear();
+
+        let update_result = cx.update_window(source, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to draw source window: {update_result:?}"
+        );
+        assert_eq!(*preview_windows.borrow(), []);
+
+        let update_result = cx.update_window(destination, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to draw destination window: {update_result:?}"
+        );
+        assert_eq!(*preview_windows.borrow(), [destination.window_id()]);
+    }
+
+    #[gpui::test]
+    fn dragged_value_drag_stays_in_window_entered_before_previous_window_exit(
+        cx: &mut TestAppContext,
+    ) {
+        let source: AnyWindowHandle = cx
+            .add_window(|_, _| DraggedValueDragView {
+                label: "source".into(),
+                observed_drops: Rc::default(),
+            })
+            .into();
+        let destination_drops = Rc::new(RefCell::new(Vec::new()));
+        let destination: AnyWindowHandle = cx
+            .add_window({
+                let destination_drops = destination_drops.clone();
+                move |_, _| DraggedValueDragView {
+                    label: "destination".into(),
+                    observed_drops: destination_drops,
+                }
+            })
+            .into();
+        drag_out_of_window(cx, source);
+        let reentry_position = point(px(30.), px(30.));
+
+        let update_result = cx.update_window(source, |_, window, cx| {
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position: reentry_position,
+                    paths: ExternalPaths::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to restore drag in source window: {update_result:?}"
+        );
+
+        let update_result = cx.update_window(destination, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position: reentry_position,
+                    paths: ExternalPaths::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to enter destination window: {update_result:?}"
+        );
+
+        let update_result = cx.update_window(source, |_, window, cx| {
+            window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
+            assert_eq!(
+                cx.active_drag_value()
+                    .and_then(|value| value.downcast_ref::<SharedString>()),
+                Some(&SharedString::from("source"))
+            );
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to exit source window: {update_result:?}"
+        );
+
+        let update_result = cx.update_window(destination, |_, window, cx| {
+            window.dispatch_event(
+                FileDropEvent::Submit {
+                    position: reentry_position,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(!cx.has_active_drag());
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to drop in destination window: {update_result:?}"
+        );
+        assert_eq!(
+            destination_drops.borrow().as_slice(),
+            [SharedString::from("source")]
+        );
+    }
+
+    #[gpui::test]
+    fn dragged_value_drag_stopped_in_any_window_ends_platform_drag(cx: &mut TestAppContext) {
+        let source: AnyWindowHandle = cx
+            .add_window(|_, _| DraggedValueDragView {
+                label: "source".into(),
+                observed_drops: Rc::default(),
+            })
+            .into();
+        let destination: AnyWindowHandle = cx
+            .add_window(|_, _| DraggedValueDragView {
+                label: "destination".into(),
+                observed_drops: Rc::default(),
+            })
+            .into();
+        drag_out_of_window(cx, source);
+
+        let update_result = cx.update_window(destination, |_, window, cx| {
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position: point(px(30.), px(30.)),
+                    paths: ExternalPaths::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to restore drag in destination window: {update_result:?}"
+        );
+
+        let update_result = cx.update_window(source, |_, window, cx| {
+            assert!(cx.stop_active_drag(window));
+            assert!(!cx.has_active_drag());
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to stop drag in source window: {update_result:?}"
+        );
+        assert!(!cx.update(|cx| cx.end_platform_drag(source.window_id())));
+    }
+
+    #[gpui::test]
+    fn dragged_value_drag_is_handed_back_when_destination_window_is_removed(
+        cx: &mut TestAppContext,
+    ) {
+        let source: AnyWindowHandle = cx
+            .add_window(|_, _| DraggedValueDragView {
+                label: "source".into(),
+                observed_drops: Rc::default(),
+            })
+            .into();
+        let destination: AnyWindowHandle = cx
+            .add_window(|_, _| DraggedValueDragView {
+                label: "destination".into(),
+                observed_drops: Rc::default(),
+            })
+            .into();
+        drag_out_of_window(cx, source);
+        let reentry_position = point(px(30.), px(30.));
+
+        let update_result = cx.update_window(destination, |_, window, cx| {
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position: reentry_position,
+                    paths: ExternalPaths::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.remove_window();
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to remove destination window: {update_result:?}"
+        );
+        assert!(cx.update(|cx| !cx.has_active_drag()));
+
+        let update_result = cx.update_window(source, |_, window, cx| {
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position: reentry_position,
+                    paths: ExternalPaths::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert_eq!(
+                cx.active_drag_value()
+                    .and_then(|value| value.downcast_ref::<SharedString>()),
+                Some(&SharedString::from("source"))
+            );
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to restore drag in source window: {update_result:?}"
         );
     }
 
