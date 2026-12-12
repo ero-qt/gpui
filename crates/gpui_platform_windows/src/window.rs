@@ -1112,7 +1112,9 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
-        let ExternalDragPayload::Files(paths) = payload;
+        let ExternalDragPayload::Files(paths) = payload else {
+            return false;
+        };
         // Encode the paths now so a payload with nothing draggable declines the drag
         // instead of handing GPUI's drag to an OS drag that never starts.
         let global = match drop_files_global(paths) {
