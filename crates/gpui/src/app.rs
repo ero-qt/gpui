@@ -3349,6 +3349,13 @@ impl App {
             .is_some_and(|drag| matches!(&drag.state, PlatformOwnedDragState::RestoredInWindow(_)))
     }
 
+    pub(crate) fn has_restored_platform_drag_in_other_window(&self, window_id: WindowId) -> bool {
+        self.platform_owned_drag.as_ref().is_some_and(|drag| {
+            matches!(&drag.state, PlatformOwnedDragState::RestoredInWindow(restored_window)
+                if *restored_window != window_id)
+        })
+    }
+
     pub(crate) fn end_platform_drag(&mut self, source_window: WindowId) -> bool {
         if !self
             .platform_owned_drag

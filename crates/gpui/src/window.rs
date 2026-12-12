@@ -4537,7 +4537,9 @@ impl Window {
             element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
             prompt_element = Some(element);
             self.prompt = Some(prompt);
-        } else if let Some(active_drag) = cx.active_drag.take() {
+        } else if !cx.has_restored_platform_drag_in_other_window(self.handle.window_id())
+            && let Some(active_drag) = cx.active_drag.take()
+        {
             let mut element = active_drag.view.clone().into_any_element();
             let offset = self.mouse_position() - active_drag.cursor_offset;
             element.prepaint_as_root(offset, AvailableSpace::min_size(), self, cx);
@@ -10939,6 +10941,82 @@ mod tests {
             "failed to end drag in source window: {update_result:?}"
         );
         assert!(!cx.update(|cx| cx.end_platform_drag(source.window_id())));
+    }
+
+    struct DragPreview(Rc<RefCell<Vec<crate::WindowId>>>);
+
+    impl Render for DragPreview {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0.borrow_mut().push(window.window_handle().window_id());
+            Empty
+        }
+    }
+
+    struct DragPreviewView {
+        preview_windows: Rc<RefCell<Vec<crate::WindowId>>>,
+    }
+
+    impl Render for DragPreviewView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("drag-preview")
+                .size_full()
+                .on_drag(SharedString::from("source"), {
+                    let preview_windows = self.preview_windows.clone();
+                    move |_, _, _, cx| cx.new(|_| DragPreview(preview_windows.clone()))
+                })
+                .external_drag_payload(|_: &SharedString, _, _| Some(ExternalDragPayload::Empty))
+        }
+    }
+
+    #[gpui::test]
+    fn restored_drag_is_painted_only_in_window_it_is_restored_in(cx: &mut TestAppContext) {
+        let preview_windows = Rc::new(RefCell::new(Vec::new()));
+        let source: AnyWindowHandle = cx
+            .add_window({
+                let preview_windows = preview_windows.clone();
+                move |_, _| DragPreviewView { preview_windows }
+            })
+            .into();
+        let destination: AnyWindowHandle = cx.add_window(|_, _| Empty).into();
+        drag_out_of_window(cx, source);
+
+        let update_result = cx.update_window(destination, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position: point(px(30.), px(30.)),
+                    paths: ExternalPaths::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to restore drag in destination window: {update_result:?}"
+        );
+        preview_windows.borrow_mut().clear();
+
+        let update_result = cx.update_window(source, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to draw source window: {update_result:?}"
+        );
+        assert_eq!(*preview_windows.borrow(), []);
+
+        let update_result = cx.update_window(destination, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to draw destination window: {update_result:?}"
+        );
+        assert_eq!(*preview_windows.borrow(), [destination.window_id()]);
     }
 
     #[gpui::test]
