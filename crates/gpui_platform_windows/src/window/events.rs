@@ -30,7 +30,7 @@ use crate::messages::{
 use crate::util::{HiLoWord, configure_dwm_dark_mode, logical_point, system_appearance};
 use crate::window::{
     CaptionButton, CaptionButtonPress, WindowsWindowInner, WindowsWindowState,
-    is_window_presentable, start_file_drag,
+    is_window_presentable, start_platform_drag,
 };
 use gpui::*;
 
@@ -1550,8 +1550,8 @@ impl WindowsWindowInner {
     }
 
     fn handle_start_external_drag(self: &Rc<Self>, handle: HWND) -> Option<isize> {
-        let global = self.state.pending_external_drag.take()?;
-        let result = start_file_drag(handle, global)
+        let drag = self.state.pending_external_drag.take()?;
+        let result = start_platform_drag(handle, drag)
             .log_err()
             .unwrap_or(ExternalDragResult::NotDropped { reason: None });
         // GPUI handed its drag to the platform when it accepted this drag, and only `Ended`
